@@ -26,7 +26,15 @@ internal class Backoff {
     private var cancelled: Bool = false
     private var fetchTask: URLSessionTask? = nil
 
-    init(attempts: Int, min: Int, max: Int, scalar: Float, logger: any CoreLogger, shouldRetry: @escaping (Error) -> Bool = { _ in true }, queue: DispatchQueue = DispatchQueue(label: "com.amplitude.experiment.backoff", qos: .default)) {
+    init(
+        attempts: Int,
+        min: Int,
+        max: Int,
+        scalar: Float,
+        logger: any CoreLogger,
+        shouldRetry: @escaping (Error) -> Bool = { _ in true },
+        queue: DispatchQueue = DispatchQueue(label: "com.amplitude.experiment.backoff", qos: .default)
+    ) {
         self.attempts = attempts
         self.min = min
         self.max = max
