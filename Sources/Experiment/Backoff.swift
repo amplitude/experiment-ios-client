@@ -15,6 +15,7 @@ internal class Backoff {
     private let max: Int
     private let scalar: Float
     private let logger: CoreLogger
+    private let shouldRetry: (Error) -> Bool
 
     // Dispatch
     private let lock = DispatchSemaphore(value: 1)
@@ -25,16 +26,18 @@ internal class Backoff {
     private var cancelled: Bool = false
     private var fetchTask: URLSessionTask? = nil
 
-    init(attempts: Int, min: Int, max: Int, scalar: Float, logger: any CoreLogger, queue: DispatchQueue = DispatchQueue(label: "com.amplitude.experiment.backoff", qos: .default)) {
+    init(attempts: Int, min: Int, max: Int, scalar: Float, logger: any CoreLogger, shouldRetry: @escaping (Error) -> Bool = { _ in true }, queue: DispatchQueue = DispatchQueue(label: "com.amplitude.experiment.backoff", qos: .default)) {
         self.attempts = attempts
         self.min = min
         self.max = max
         self.scalar = scalar
         self.logger = logger
+        self.shouldRetry = shouldRetry
         self.fetchQueue = queue
     }
 
     func start(
+        initialError: Error,
         function: @escaping ( @escaping (Error?) -> Void) -> URLSessionTask?
     ) {
         lock.wait()
@@ -42,7 +45,8 @@ internal class Backoff {
         if started {
             return
         }
-        self.backoff(attempt: 0, delay: self.min, function: function)
+        started = true
+        self.backoff(attempt: 0, baseDelay: self.min, error: initialError, function: function)
     }
 
     func cancel() {
@@ -59,9 +63,22 @@ internal class Backoff {
 
     private func backoff(
         attempt: Int,
-        delay: Int,
+        baseDelay: Int,
+        error: Error,
         function: @escaping ( @escaping (Error?) -> Void) -> URLSessionTask?
     ) {
+        guard shouldRetry(error) else {
+            return
+        }
+        let delay: Int
+        if let retryAfter = (error as? FetchError)?.retryAfterMillis {
+            guard retryAfter <= max else {
+                return
+            }
+            delay = retryAfter
+        } else {
+            delay = Self.jitteredDelay(baseDelay, max: max)
+        }
         fetchQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
             guard let self = self else {
                 return
@@ -70,7 +87,7 @@ internal class Backoff {
                 return
             }
             self.fetchTask = function() { error in
-                guard error != nil else {
+                guard let error = error else {
                     // Success
                     self.logger.log(message: "Retry success")
                     return
@@ -79,10 +96,15 @@ internal class Backoff {
                 // Retry the request function
                 let nextAttempt = attempt + 1
                 if nextAttempt < self.attempts {
-                    let nextDelay = Int(Swift.min(Float(delay) * self.scalar, Float(self.max)))
-                    self.backoff(attempt: nextAttempt, delay: nextDelay, function: function);
+                    let nextDelay = Int(Swift.min(Float(baseDelay) * self.scalar, Float(self.max)))
+                    self.backoff(attempt: nextAttempt, baseDelay: nextDelay, error: error, function: function)
                 }
             }
         }
+    }
+
+    internal static func jitteredDelay(_ baseDelay: Int, max: Int, randomUnit: Double = Double.random(in: 0...1)) -> Int {
+        let multiplier = 0.8 + 0.4 * randomUnit
+        return Swift.min(Int(Double(baseDelay) * multiplier), max)
     }
 }

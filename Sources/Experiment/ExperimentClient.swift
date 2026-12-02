@@ -411,7 +411,7 @@ internal class DefaultExperimentClient : NSObject, ExperimentClient {
             case .failure(let error):
                 completion(result)
                 if retry && self.shouldRetryFetch(error) {
-                    self.startRetries(user: user, options: options)
+                    self.startRetries(user: user, options: options, initialError: error)
                 }
             }
         }
@@ -545,7 +545,11 @@ internal class DefaultExperimentClient : NSObject, ExperimentClient {
             }
             self.logger.debug(message: "Received fetch response: \(httpResponse)")
             guard httpResponse.statusCode == 200 else {
-                completion(Result.failure(FetchError(httpResponse.statusCode, "Error Response: status=\(httpResponse.statusCode)")))
+                completion(Result.failure(FetchError(
+                    httpResponse.statusCode,
+                    "Error Response: status=\(httpResponse.statusCode)",
+                    retryAfterMillis: FetchError.retryAfterMillis(from: httpResponse)
+                )))
                 return
             }
             guard let data = data else {
@@ -566,7 +570,7 @@ internal class DefaultExperimentClient : NSObject, ExperimentClient {
         return task
     }
 
-    internal func startRetries(user: ExperimentUser, options: FetchOptions?) {
+    internal func startRetries(user: ExperimentUser, options: FetchOptions?, initialError: Error) {
         backoffLock.wait()
         defer { backoffLock.signal() }
         self.backoff?.cancel()
@@ -575,9 +579,10 @@ internal class DefaultExperimentClient : NSObject, ExperimentClient {
             min: fetchBackoffMinMillis,
             max: fetchBackoffMaxMillis,
             scalar: fetchBackoffScalar,
-            logger: logger
+            logger: logger,
+            shouldRetry: { [weak self] error in self?.shouldRetryFetch(error) ?? false }
         )
-        self.backoff?.start() { completion in
+        self.backoff?.start(initialError: initialError) { completion in
             return self.fetchInternal(user: user, timeoutMillis: fetchBackoffTimeout, retry: false, options: options) { result in
                 switch result {
                 case .success:

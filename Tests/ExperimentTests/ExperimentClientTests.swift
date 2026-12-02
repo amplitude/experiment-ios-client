@@ -1064,6 +1064,7 @@ class ExperimentClientTests: XCTestCase {
         var flagCalls = 0
         var mockFlags: (() -> Result<[String: EvaluationFlag], Error>)? = nil
         var startRetriesCalls = 0
+        var useRealRetries = false
         
         override func doFetch(
             user: ExperimentUser,
@@ -1092,9 +1093,11 @@ class ExperimentClientTests: XCTestCase {
             }
         }
         
-        override func startRetries(user: ExperimentUser, options: FetchOptions?) {
+        override func startRetries(user: ExperimentUser, options: FetchOptions?, initialError: Error) {
             startRetriesCalls += 1
-            return
+            if useRealRetries {
+                super.startRetries(user: user, options: options, initialError: initialError)
+            }
         }
     }
     
@@ -1283,6 +1286,101 @@ class ExperimentClientTests: XCTestCase {
             client.fetchBlocking(user: user, isTestRetry: true)
             XCTAssertEqual(retryCalled, client.startRetriesCalls)
         }
+    }
+
+    func testRemoteFetchStopsAfterNonRetryableBackgroundFailure() {
+        let client = MockClient(
+            apiKey: API_KEY,
+            config: ExperimentConfigBuilder().fetchRetryOnFailure(true).build(),
+            storage: InMemoryStorage()
+        )
+        client.useRealRetries = true
+        let secondRequest = expectation(description: "background request returned 400")
+        let lock = NSLock()
+        var requests = 0
+        client.mockFetch = {
+            lock.lock()
+            requests += 1
+            let count = requests
+            lock.unlock()
+            if count == 2 {
+                secondRequest.fulfill()
+            }
+            return .failure(FetchError(count == 1 ? 500 : 400, "failure"))
+        }
+
+        client.fetchBlocking(user: testUser, isTestRetry: true)
+        wait(for: [secondRequest], timeout: 2)
+        // A third request would be scheduled within roughly one second.
+        Thread.sleep(forTimeInterval: 1.2)
+        lock.lock()
+        let finalCount = requests
+        lock.unlock()
+        XCTAssertEqual(finalCount, 2)
+    }
+
+    private func retryBackoff(maxDelay: Int = 100) -> Backoff {
+        Backoff(attempts: 3, min: 10, max: maxDelay, scalar: 1.5, logger: MockCoreLogger())
+    }
+
+    func testRetryAfterShortDelayIsHonored() {
+        let response = HTTPURLResponse(
+            url: URL(string: "https://example.com/sdk/v2/vardata")!,
+            statusCode: 429,
+            httpVersion: nil,
+            headerFields: ["Retry-After": "1"]
+        )!
+        let retryAfter = FetchError.retryAfterMillis(from: response)
+        XCTAssertEqual(retryAfter, 1000)
+        let firstRetry = expectation(description: "retry after header delay")
+        let started = Date()
+        let backoff = retryBackoff(maxDelay: 1500)
+        backoff.start(initialError: FetchError(429, "rate limited", retryAfterMillis: retryAfter)) { completion in
+            XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.95)
+            completion(nil)
+            firstRetry.fulfill()
+            return nil
+        }
+        wait(for: [firstRetry], timeout: 2)
+    }
+
+    func testRetryAfterBeyondCapStopsRetries() {
+        let response = HTTPURLResponse(
+            url: URL(string: "https://example.com/sdk/v2/vardata")!,
+            statusCode: 429,
+            httpVersion: nil,
+            headerFields: ["Retry-After": "1"]
+        )!
+        let request = expectation(description: "no background request")
+        request.isInverted = true
+        let backoff = retryBackoff()
+        backoff.start(initialError: FetchError(429, "rate limited", retryAfterMillis: FetchError.retryAfterMillis(from: response))) { _ in
+            request.fulfill()
+            return nil
+        }
+        wait(for: [request], timeout: 0.15)
+    }
+
+    func testRetryAfterHTTPDate() {
+        let response = HTTPURLResponse(
+            url: URL(string: "https://example.com/sdk/v2/vardata")!,
+            statusCode: 503,
+            httpVersion: nil,
+            headerFields: ["Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"]
+        )!
+        let now = Date(timeIntervalSince1970: 1445412475)
+        XCTAssertEqual(FetchError.retryAfterMillis(from: response, now: now), 5000)
+    }
+
+    func testRetryDelayJitterStaysWithinBounds() {
+        XCTAssertEqual(Backoff.jitteredDelay(500, max: 10000, randomUnit: 0), 400)
+        XCTAssertEqual(Backoff.jitteredDelay(500, max: 10000, randomUnit: 1), 600)
+        for _ in 0..<100 {
+            let delay = Backoff.jitteredDelay(500, max: 10000)
+            XCTAssertGreaterThanOrEqual(delay, 400)
+            XCTAssertLessThanOrEqual(delay, 600)
+        }
+        XCTAssertLessThanOrEqual(Backoff.jitteredDelay(10000, max: 10000, randomUnit: 1), 10000)
     }
     
     func testFlagConfigPollingIntervalConfigNotSet() {
