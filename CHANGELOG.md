@@ -1,3 +1,10 @@
+## [1.20.4](https://github.com/amplitude/experiment-ios-client/compare/v1.20.3...v1.20.4) (2026-12-03)
+
+
+### Bug Fixes
+
+* **experiment:** respect retry eligibility and Retry-After in fetch retries ([#104](https://github.com/amplitude/experiment-ios-client/issues/104)) ([6cf1bfe](https://github.com/amplitude/experiment-ios-client/commit/6cf1bfe46b934068b3e5b9dd229cd65a19919f36))
+
 ## [1.20.3](https://github.com/amplitude/experiment-ios-client/compare/v1.20.2...v1.20.3) (2026-09-08)
 
 
