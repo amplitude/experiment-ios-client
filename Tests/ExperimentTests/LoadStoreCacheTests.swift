@@ -11,6 +11,19 @@ import XCTest
 @testable import Experiment
 
 class LoadStoreCacheTests: XCTestCase {
+
+    func testInMemoryStorageSupportsConcurrentAccess() {
+        let storage = InMemoryStorage()
+        DispatchQueue.concurrentPerform(iterations: 1000) { index in
+            let key = "key-\(index)"
+            let value = Data("value-\(index)".utf8)
+
+            storage.put(key: key, value: value)
+            XCTAssertEqual(storage.get(key: key), value)
+            storage.delete(key: key)
+            XCTAssertNil(storage.get(key: key))
+        }
+    }
     
     func testCacheMethods() {
         let storage = InMemoryStorage()

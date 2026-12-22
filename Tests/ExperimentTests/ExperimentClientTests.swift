@@ -1636,15 +1636,24 @@ class TestUserProvider : ExperimentUserProvider {
 
 class InMemoryStorage: Storage {
     private var store: [String: Data] = [:]
+    // Flag and variant caches persist on concurrent background queues.
+    private let lock = NSLock()
+
     func get(key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
         return store[key]
     }
     
     func put(key: String, value: Data) {
+        lock.lock()
+        defer { lock.unlock() }
         store[key] = value
     }
     
     func delete(key: String) {
+        lock.lock()
+        defer { lock.unlock() }
         store.removeValue(forKey: key)
     }
 }
