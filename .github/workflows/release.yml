@@ -75,7 +75,8 @@ jobs:
     runs-on: macos-15
     needs: [test]
     permissions:
-      # semantic-release checks that it can push, even in a dry run. Nothing is pushed.
+      # semantic-release runs `git push --dry-run` to check access, which needs write.
+      # Nothing is sent, so the protection on main doesn't apply.
       contents: write
     env:
       SWIFT_DOC_VERSION: '1.0.0-rc.1'
