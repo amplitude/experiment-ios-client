@@ -1,0 +1,230 @@
+name: Experiment iOS release
+on:
+  workflow_call:
+    inputs:
+      mode: { required: true, type: string }
+      revision: { required: true, type: string }
+      release_pr: { type: string }
+      prepare_run_id: { type: string }
+      receipt_run_id: { type: string }
+    outputs:
+      release_id:
+        value: 370453279/${{ inputs.prepare_run_id || github.run_id }}
+      outcome:
+        value: >-
+          ${{ jobs.publish.outputs.proof && 'published' ||
+              jobs.prepare.outputs.plan && 'prepared' ||
+              jobs.plan.outputs.candidate && 'preview' ||
+              jobs.plan.outputs.version == 'none' && 'no-release' || '' }}
+      evidence:
+        value: ${{ jobs.publish.outputs.proof || jobs.prepare.outputs.plan || jobs.plan.outputs.candidate || '' }}
+
+permissions: {}
+defaults:
+  run: { shell: bash }
+env:
+  SDK_PUBLISHER_API: ${{ github.workspace }}/publisher/api/v1.mjs
+  SDK_ID: '370453279'
+  MODE: ${{ inputs.mode }}
+  REVISION: ${{ inputs.revision }}
+  RELEASE_PR: ${{ inputs.release_pr }}
+  PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+  RECEIPT_RUN_ID: ${{ inputs.receipt_run_id }}
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: read, actions: read }
+    outputs:
+      receipt: ${{ steps.receipt.outputs.artifact-id }}
+    steps:
+      - &tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/experiment-ios-client
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+      - &publisher
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with: { ref: '${{ github.sha }}', path: publisher, persist-credentials: false }
+      - &node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with: { node-version: '24', package-manager-cache: false }
+      - name: Validate the request and record the approved release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ job.workflow_sha }}
+          CALLEE: ${{ job.workflow_ref }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: node tooling/scripts/release.mjs request
+      - id: receipt
+        if: inputs.mode == 'publish'
+        uses: &upload actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-receipt-370453279
+          path: release-receipt.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # Keep npm dependencies and selected SDK code out of jobs with release credentials.
+  plan:
+    needs: resolve
+    if: inputs.mode == 'dry-run' || inputs.mode == 'prepare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      candidate: ${{ steps.candidate.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - *node
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/experiment-ios-client
+          ref: ${{ inputs.revision }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - working-directory: tooling
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - id: plan
+        working-directory: source
+        run: node ../tooling/scripts/plan.mjs
+      - id: candidate
+        if: steps.plan.outputs.version != 'none'
+        uses: *upload
+        with: { name: ios-candidate, path: candidate.json, if-no-files-found: error, retention-days: 7 }
+
+  test:
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphonesimulator
+            destination: platform=iOS Simulator,name=iPhone 16,OS=latest
+            runtime: iOS
+          - sdk: macosx
+            destination: platform=macOS
+            runtime: ''
+          - sdk: appletvsimulator
+            destination: platform=tvOS Simulator,name=Apple TV,OS=latest
+            runtime: tvOS
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: amplitude/experiment-ios-client
+          ref: ${{ inputs.revision }}
+          path: source
+          persist-credentials: false
+      - if: needs.plan.outputs.candidate != ''
+        uses: &download actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with: &candidate
+          artifact-ids: ${{ needs.plan.outputs.candidate }}
+          merge-multiple: true
+          path: candidate
+      - name: Test the candidate with Xcode 16.3
+        working-directory: source
+        env:
+          SDK: ${{ matrix.sdk }}
+          DESTINATION: ${{ matrix.destination }}
+          RUNTIME: ${{ matrix.runtime }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$REVISION" ]]
+          if [[ "$VERSION" != none ]]; then
+            for file in CHANGELOG.md Sources/Experiment/ExperimentConfig.swift; do
+              encoded="$(jq -er --arg f "$file" '.files[$f]' ../candidate/candidate.json)"
+              /usr/bin/base64 -D <<< "$encoded" > "$file"
+            done
+          fi
+          sudo xcode-select -switch /Applications/Xcode_16.3.app
+          xcodebuild -runFirstLaunch
+          if [[ -n "$RUNTIME" ]]; then
+            xcrun simctl list >/dev/null
+            sudo xcodebuild -downloadPlatform "$RUNTIME"
+          fi
+          carthage bootstrap --use-xcframeworks
+          xcodebuild test -project Experiment.xcodeproj -scheme Experiment -sdk "$SDK" -destination "$DESTINATION"
+
+  prepare:
+    needs: [plan, test]
+    if: github.run_attempt == '1' && inputs.mode == 'prepare' && needs.plan.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: experiment-ios-client-prepare
+    permissions: { contents: read, actions: read, id-token: write }
+    outputs:
+      plan: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - uses: *download
+        with: *candidate
+      - id: token
+        uses: &sts amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/experiment-ios-client
+          identity: sdk-publisher-prepare
+      - id: open
+        env:
+          CANDIDATE_ID: ${{ needs.plan.outputs.candidate }}
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+          PIN: ${{ job.workflow_sha }}
+          CALLEE: ${{ job.workflow_ref }}
+        run: node tooling/scripts/release.mjs prepare
+      - id: save
+        uses: *upload
+        with:
+          name: release-plan-370453279-${{ steps.open.outputs.pr }}
+          path: release-plan.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Mark the recorded PR ready
+        env:
+          PLAN_ID: ${{ steps.save.outputs.artifact-id }}
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+          PIN: ${{ job.workflow_sha }}
+          CALLEE: ${{ job.workflow_ref }}
+        run: node tooling/scripts/release.mjs ready
+
+  publish:
+    needs: resolve
+    if: github.run_attempt == '1' && (inputs.mode == 'publish' || inputs.mode == 'recover')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: experiment-ios-client-github
+    permissions: { contents: read, actions: read, id-token: write }
+    outputs:
+      proof: ${{ steps.proof.outputs.artifact-id }}
+    steps:
+      - *tooling
+      - *publisher
+      - *node
+      - id: token
+        uses: *sts
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/experiment-ios-client
+          identity: sdk-publisher-release
+      - name: Publish or recover the version tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TOKEN: ${{ steps.token.outputs.token }}
+          PIN: ${{ job.workflow_sha }}
+          RECEIPT_ID: ${{ needs.resolve.outputs.receipt }}
+        run: node tooling/scripts/release.mjs publish
+      - id: proof
+        uses: *upload
+        with: { name: verified-ios, path: verified.json, if-no-files-found: error, retention-days: 30 }
